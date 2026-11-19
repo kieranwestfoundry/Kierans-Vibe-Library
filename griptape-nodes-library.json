@@ -46,9 +46,15 @@
         "python-docx",
         "PyMuPDF",
         "langchain-text-splitters",
-        "decord",
+        "decord; sys_platform != 'darwin' or platform_machine != 'arm64'",
+        "decord2; sys_platform == 'darwin' and platform_machine == 'arm64'",
         "mediapy",
-        "accelerate"
+        "accelerate",
+        "mlx==0.32.2; sys_platform == 'darwin' and platform_machine == 'arm64'",
+        "mlx-lm==0.31.1; sys_platform == 'darwin' and platform_machine == 'arm64'",
+        "mlx-arsenal==0.2.4; sys_platform == 'darwin' and platform_machine == 'arm64'",
+        "ltx-core-mlx @ git+https://github.com/dgrauet/ltx-2-mlx.git@747b30ef10e92a011e85b2aa0f6c4ee86ced5218#subdirectory=packages/ltx-core-mlx ; sys_platform == 'darwin' and platform_machine == 'arm64'",
+        "ltx-pipelines-mlx @ git+https://github.com/dgrauet/ltx-2-mlx.git@747b30ef10e92a011e85b2aa0f6c4ee86ced5218#subdirectory=packages/ltx-pipelines-mlx ; sys_platform == 'darwin' and platform_machine == 'arm64'"
       ]
     }
   },
@@ -475,6 +481,39 @@
         "display_name": "NormalCrafter (Local)",
         "icon": "clapperboard",
         "group": "edit"
+      }
+    },
+    {
+      "class_name": "LTXMLXPipelineBuilderNode",
+      "file_path": "vibe_nodes_library/ltxMlx/ltx_mlx_pipeline_builder_node.py",
+      "metadata": {
+        "category": "diffusion",
+        "description": "Builds an LTX-2.3 pipeline on Apple Silicon via MLX (dgrauet/ltx-2-mlx). Downloads only the files the chosen mode needs. Clone of the diffusers Build Pipeline for MLX packs.",
+        "display_name": "LTX-2.3 MLX Pipeline Builder",
+        "icon": "Sparkles",
+        "group": "create"
+      }
+    },
+    {
+      "class_name": "LTXMLXGenerateNode",
+      "file_path": "vibe_nodes_library/ltxMlx/ltx_mlx_generate_node.py",
+      "metadata": {
+        "category": "diffusion",
+        "description": "Text/image-to-video with an LTX-2.3 MLX pipeline. Optional image anchors frame 0.",
+        "display_name": "LTX-2.3 MLX Generate",
+        "icon": "clapperboard",
+        "group": "create"
+      }
+    },
+    {
+      "class_name": "ListToSequence",
+      "file_path": "vibe_nodes_library/sequence/list_to_sequence.py",
+      "metadata": {
+        "category": "video",
+        "description": "Turns a list of frames (paths, URLs, image artifacts) into a Sequence. References the originals when they already form a numbered sequence, otherwise copies them in list order into a new versioned project sequence.",
+        "display_name": "List to Sequence",
+        "icon": "ListVideo",
+        "group": "video"
       }
     }
   ],
