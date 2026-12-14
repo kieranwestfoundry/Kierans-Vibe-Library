@@ -2,6 +2,7 @@ import json
 import shutil
 import subprocess
 import tempfile
+from io import BytesIO
 from pathlib import Path
 from typing import Any
 
@@ -17,6 +18,7 @@ from griptape_nodes.traits.clamp import Clamp
 from griptape_nodes.traits.color_picker import ColorPicker
 from griptape_nodes.traits.options import Options
 from PIL import Image, UnidentifiedImageError
+from PIL import ImageColor
 
 from griptape_nodes_library.utils.file_utils import generate_filename
 from griptape_nodes_library.video.base_video_processor import BaseVideoProcessor
@@ -172,6 +174,21 @@ class ExtractFramesToGrid(BaseVideoProcessor):
         self.output_format.add_trait(Options(choices=["png", "jpeg", "webp"]))
         self.add_parameter(self.output_format)
 
+        self.target_file_size_kb = ParameterInt(
+            name="target_file_size_kb",
+            default_value=0,
+            tooltip=(
+                "Target maximum size of the output image in KB (0 = off). "
+                "jpeg/webp: picks the highest quality that fits. "
+                "png: optimises, then reduces the colour palette. "
+                "If it still doesn't fit, the image is scaled down until it does."
+            ),
+            allowed_modes={ParameterMode.INPUT, ParameterMode.PROPERTY},
+            ui_options={"display_name": "Target File Size (KB)", "step": 50},
+        )
+        self.target_file_size_kb.add_trait(Clamp(min_val=0, max_val=1_000_000))
+        self.add_parameter(self.target_file_size_kb)
+
         self.grid_output = ParameterImage(
             name="grid_output",
             default_value=None,
@@ -300,6 +317,8 @@ class ExtractFramesToGrid(BaseVideoProcessor):
             exceptions.append(ValueError(f"{self.name}: Columns must be > 0"))
         if self.get_parameter_value("nth_frame") <= 0:
             exceptions.append(ValueError(f"{self.name}: Extract Every Nth Frame must be > 0"))
+        if (self.get_parameter_value("target_file_size_kb") or 0) < 0:
+            exceptions.append(ValueError(f"{self.name}: Target File Size must be 0 (off) or more"))
         return exceptions
 
     def _get_output_dimensions(self, output_image_size: str, output_preset: str, output_image_width_param: int) -> tuple[int, int | None, bool]:
@@ -343,6 +362,122 @@ class ExtractFramesToGrid(BaseVideoProcessor):
 
         canvas.paste(grid_image, (x_offset, y_offset), grid_image if grid_image.mode == "RGBA" else None)
         return canvas
+
+    # --- Target file size ---
+    _MIN_TARGET_DIMENSION = 64
+    _DOWNSCALE_STEP = 0.85
+    _PNG_PALETTE_STEPS = (256, 128, 64, 32)
+
+    def _encode_to_target_size(self, image: Any, output_format: str) -> bytes:
+        """Encode the grid, honouring target_file_size_kb when it is set (> 0)."""
+        target_kb = self.get_parameter_value("target_file_size_kb") or 0
+        if target_kb <= 0:
+            return image_to_bytes(image, output_format)
+
+        fmt = output_format.lower()
+        target_bytes = int(target_kb * 1024)
+        if fmt == "jpeg":
+            image = self._flatten_for_jpeg(image)
+
+        current = image
+        smallest: tuple[bytes, str, tuple[int, int]] | None = None
+        while True:
+            data, setting = self._best_encoding_under(current, fmt, target_bytes)
+            if data is not None:
+                self._log_target_result(target_kb, data, setting, current.size, image.size, reached=True)
+                return data
+            # Nothing fits at this size: remember the smallest attempt, then scale down.
+            fallback, fallback_setting = self._smallest_encoding(current, fmt)
+            if smallest is None or len(fallback) < len(smallest[0]):
+                smallest = (fallback, fallback_setting, current.size)
+            new_size = (
+                max(1, round(current.width * self._DOWNSCALE_STEP)),
+                max(1, round(current.height * self._DOWNSCALE_STEP)),
+            )
+            if min(new_size) < self._MIN_TARGET_DIMENSION:
+                data, setting, size = smallest
+                self._log_target_result(target_kb, data, setting, size, image.size, reached=False)
+                return data
+            current = image.resize(new_size, Image.Resampling.LANCZOS)
+
+    def _best_encoding_under(self, image: Any, fmt: str, target_bytes: int) -> tuple[bytes | None, str]:
+        """Highest-quality encoding of `image` that is <= target_bytes, or (None, "")."""
+        if fmt in ("jpeg", "webp"):
+            lo, hi = 5, 95
+            best: tuple[bytes, str] | None = None
+            while lo <= hi:
+                quality = (lo + hi) // 2
+                data = self._encode_with_quality(image, fmt, quality)
+                if len(data) <= target_bytes:
+                    best = (data, f"quality {quality}")
+                    lo = quality + 1
+                else:
+                    hi = quality - 1
+            return best if best else (None, "")
+
+        # png (lossless): optimised full colour first, then shrinking palettes.
+        data = self._encode_png(image, colors=None)
+        if len(data) <= target_bytes:
+            return data, "optimised"
+        for colors in self._PNG_PALETTE_STEPS:
+            data = self._encode_png(image, colors=colors)
+            if len(data) <= target_bytes:
+                return data, f"{colors}-colour palette"
+        return None, ""
+
+    def _smallest_encoding(self, image: Any, fmt: str) -> tuple[bytes, str]:
+        if fmt in ("jpeg", "webp"):
+            return self._encode_with_quality(image, fmt, 5), "quality 5"
+        colors = self._PNG_PALETTE_STEPS[-1]
+        return self._encode_png(image, colors=colors), f"{colors}-colour palette"
+
+    @staticmethod
+    def _encode_with_quality(image: Any, fmt: str, quality: int) -> bytes:
+        buffer = BytesIO()
+        if fmt == "jpeg":
+            image.save(buffer, format="JPEG", quality=quality, optimize=True)
+        else:
+            image.save(buffer, format="WEBP", quality=quality, method=4)
+        return buffer.getvalue()
+
+    @staticmethod
+    def _encode_png(image: Any, colors: int | None) -> bytes:
+        buffer = BytesIO()
+        if colors is None:
+            image.save(buffer, format="PNG", optimize=True)
+        else:
+            has_alpha = image.mode in ("RGBA", "LA") or (image.mode == "P" and "transparency" in image.info)
+            source = image.convert("RGBA" if has_alpha else "RGB")
+            method = Image.Quantize.FASTOCTREE if has_alpha else Image.Quantize.MEDIANCUT
+            source.quantize(colors=colors, method=method).save(buffer, format="PNG", optimize=True)
+        return buffer.getvalue()
+
+    def _flatten_for_jpeg(self, image: Any) -> Any:
+        """JPEG has no alpha: composite onto the background colour."""
+        if image.mode == "RGB":
+            return image
+        rgba = image.convert("RGBA")
+        try:
+            background_rgb = ImageColor.getrgb(self.get_parameter_value("background_color") or "#000000")[:3]
+        except ValueError:
+            background_rgb = (0, 0, 0)
+        flat = Image.new("RGB", rgba.size, background_rgb)
+        flat.paste(rgba, mask=rgba.getchannel("A"))
+        return flat
+
+    def _log_target_result(  # noqa: PLR0913
+        self, target_kb: int, data: bytes, setting: str, size: tuple[int, int], original_size: tuple[int, int], *, reached: bool
+    ) -> None:
+        resized = f", scaled {original_size[0]}x{original_size[1]} -> {size[0]}x{size[1]}" if size != original_size else ""
+        if reached:
+            msg = f"[Target {target_kb} KB: wrote {len(data) / 1024:.1f} KB ({setting}{resized})]\n"
+        else:
+            msg = (
+                f"[WARNING: couldn't reach {target_kb} KB without going below "
+                f"{self._MIN_TARGET_DIMENSION}px; wrote the smallest result, {len(data) / 1024:.1f} KB "
+                f"({setting}{resized})]\n"
+            )
+        self.append_value_to_parameter("logs", msg)
 
     def process(self) -> AsyncResult[None]:
         """Entry point for async Griptape engine execution."""
@@ -418,7 +553,7 @@ class ExtractFramesToGrid(BaseVideoProcessor):
             # Save the final grid
             filename = generate_filename(node_name=self.name, suffix=self._get_output_suffix(), extension=output_format)
             static_url = GriptapeNodes.StaticFilesManager().save_static_file(
-                image_to_bytes(grid_image, output_format), filename
+                self._encode_to_target_size(grid_image, output_format), filename
             )
             
             self.parameter_output_values["grid_output"] = ImageUrlArtifact(value=static_url)

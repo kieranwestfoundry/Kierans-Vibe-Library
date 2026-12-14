@@ -107,6 +107,19 @@ class LTXMLXPipelineBuilderNode(SuccessFailureNode):
             )
         )
 
+        self.add_parameter(
+            Parameter(
+                name="ic_lora",
+                type="str",
+                default_value=common.DEFAULT_IC_LORA,
+                tooltip=(
+                    "ic_lora mode only: video-to-video IC-LoRA (HF repo id or local .safetensors). "
+                    "Union Control follows a depth / canny / pose control video wired into Generate."
+                ),
+                allowed_modes={ParameterMode.PROPERTY, ParameterMode.INPUT},
+            )
+        )
+
         self._info = ParameterMessage(
             name="ltx_mlx_info",
             variant="info",
@@ -138,7 +151,7 @@ class LTXMLXPipelineBuilderNode(SuccessFailureNode):
 
     def _current_config(self) -> dict:
         local_dir = (self.get_parameter_value("local_model_dir") or "").strip()
-        return common.make_config(
+        cfg = common.make_config(
             model=local_dir or self.get_parameter_value("model"),
             mode=self.get_parameter_value("mode"),
             gemma_model_id=self.get_parameter_value("gemma_model_id"),
@@ -146,6 +159,7 @@ class LTXMLXPipelineBuilderNode(SuccessFailureNode):
             lora_path=self.get_parameter_value("lora_path"),
             lora_strength=self.get_parameter_value("lora_strength"),
         )
+        return common.with_ic_lora(cfg, self.get_parameter_value("ic_lora"))
 
     def _publish_config(self) -> None:
         cfg = self._current_config()

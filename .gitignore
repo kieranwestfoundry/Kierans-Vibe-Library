@@ -1,0 +1,16 @@
+# Python
+__pycache__/
+*.pyc
+.venv/
+
+# Backups
+*.bak
+*.bak_*
+
+# Griptape Nodes per-machine data
+.griptape-nodes-metadata/
+.griptape-nodes-previews/
+.griptape-nodes-thumbnails/
+
+# OS
+.DS_Store

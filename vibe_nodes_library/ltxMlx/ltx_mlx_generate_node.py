@@ -22,6 +22,7 @@ from griptape_nodes.exe_types.core_types import Parameter, ParameterMode
 from griptape_nodes.exe_types.node_types import AsyncResult, SuccessFailureNode
 from griptape_nodes.retained_mode.griptape_nodes import GriptapeNodes
 from griptape_nodes.traits.slider import Slider
+from griptape_nodes.traits.options import Options
 
 _THIS_DIR = Path(__file__).resolve().parent
 if str(_THIS_DIR) not in sys.path:
@@ -52,6 +53,26 @@ def _image_to_temp_file(image_artifact: Any) -> Path:
     os.close(fd)
     Path(tmp).write_bytes(data)
     return Path(tmp)
+
+
+def _video_to_file(video: Any, dest_dir: Path) -> Path:
+    """VideoUrlArtifact / bytes / path string -> a file ffmpeg can read. Local files are used in place."""
+    value = getattr(video, "value", video)
+    if isinstance(value, (bytes, bytearray)):
+        dest = dest_dir / "ltx_mlx_control.mp4"
+        dest.write_bytes(bytes(value))
+        return dest
+    src = str(value).strip()
+    if not src:
+        raise ValueError("control_video is empty.")
+    local = Path(src).expanduser()
+    if local.is_file():
+        return local
+    from griptape_nodes.files.file import File
+
+    dest = dest_dir / ("ltx_mlx_control" + (Path(src.split("?")[0]).suffix or ".mp4"))
+    dest.write_bytes(File(src).read_bytes())
+    return dest
 
 
 class LTXMLXGenerateNode(SuccessFailureNode):
@@ -97,6 +118,42 @@ class LTXMLXGenerateNode(SuccessFailureNode):
                 default_value=None,
                 tooltip="Optional first-frame anchor (I2V, frame 0, strength 1.0).",
                 allowed_modes={ParameterMode.INPUT},
+            )
+        )
+        self.add_parameter(
+            Parameter(
+                name="control_video",
+                input_types=["VideoUrlArtifact", "str"],
+                type="VideoUrlArtifact",
+                default_value=None,
+                tooltip=(
+                    "ic_lora mode: control video (depth, canny or pose render). Needs at least num_frames frames "
+                    "at the output frame rate. A local file path string also works."
+                ),
+                allowed_modes={ParameterMode.INPUT},
+            )
+        )
+        self.add_parameter(
+            Parameter(
+                name="control_strength",
+                type="float",
+                default_value=1.0,
+                tooltip="ic_lora mode: strength of the control video conditioning.",
+                allowed_modes={ParameterMode.PROPERTY, ParameterMode.INPUT},
+                traits={Slider(min_val=0.0, max_val=1.0)},
+            )
+        )
+        self.add_parameter(
+            Parameter(
+                name="ic_lora_stages",
+                type="str",
+                default_value=common.IC_LORA_STAGES[0],
+                tooltip=(
+                    "ic_lora mode. upsample_refine: half-res gen + control-aware refine (recommended). "
+                    "two_stage: upstream default, refine drops the control. single_stage: full res, heaviest."
+                ),
+                allowed_modes={ParameterMode.PROPERTY},
+                traits={Options(choices=common.IC_LORA_STAGES)},
             )
         )
         self.add_parameter(
@@ -176,6 +233,9 @@ class LTXMLXGenerateNode(SuccessFailureNode):
             errors.append(ValueError(f"{self.name}: connect an LTX-2.3 MLX Pipeline Builder to 'pipeline'."))
         if not (self.get_parameter_value("prompt") or "").strip():
             errors.append(ValueError(f"{self.name}: prompt is empty."))
+        cfg = self.get_parameter_value("pipeline")
+        if isinstance(cfg, dict) and cfg.get("mode") == "ic_lora" and not self.get_parameter_value("control_video"):
+            errors.append(ValueError(f"{self.name}: ic_lora mode needs a control_video (depth / canny / pose)."))
         return errors or None
 
     def process(self) -> AsyncResult:
@@ -195,8 +255,30 @@ class LTXMLXGenerateNode(SuccessFailureNode):
         except Exception as e:  # noqa: BLE001
             logger.exception("%s: LTX-2.3 MLX generation failed", self.name)
             lines.append(f"FAILED: {type(e).__name__}: {e}")
+            import traceback  # debug: show the traceback in the node output, not only the engine log
+            lines.append(traceback.format_exc().rstrip())
             self._set_status_results(was_successful=False, result_details="\n".join(lines))
             self._handle_failure_exception(e)
+
+    def _ic_lora_kwargs(self, kwargs: dict, out_dir: Path, log) -> dict:
+        """Map the T2V/I2V kwargs onto ICLoraPipeline.generate_and_save."""
+        control = _video_to_file(self.get_parameter_value("control_video"), out_dir)
+        strength = self.get_parameter_value("control_strength")
+        strength = float(1.0 if strength is None else strength)
+        stages = self.get_parameter_value("ic_lora_stages") or common.IC_LORA_STAGES[0]
+
+        out = {k: v for k, v in kwargs.items() if k not in ("image", "negative_prompt")}
+        out["video_conditioning"] = [(str(control), strength)]
+        if "image" in kwargs:  # style keyframe on frame 0
+            out["images"] = [(kwargs["image"], 0, 1.0)]
+        if "negative_prompt" in kwargs:
+            log("Negative prompt ignored: ic_lora runs the distilled transformer without CFG.")
+        if stages == "upsample_refine":
+            out.update(upsample_only=True, refine_steps=3)
+        elif stages == "single_stage":
+            out["single_stage"] = True
+        log(f"IC-LoRA: control {control.name} @ {strength:.2f}, stages={stages}.")
+        return out
 
     def _generate(self, log) -> None:
         cfg = self.get_parameter_value("pipeline")
@@ -246,6 +328,8 @@ class LTXMLXGenerateNode(SuccessFailureNode):
             kwargs["image"] = str(image_path)
         if negative:
             kwargs["negative_prompt"] = negative
+        if mode == "ic_lora":
+            kwargs = self._ic_lora_kwargs(kwargs, out_dir, log)
 
         def _do() -> None:
             pipe.generate_audio = generate_audio

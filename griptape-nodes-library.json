@@ -54,7 +54,11 @@
         "mlx-lm==0.31.1; sys_platform == 'darwin' and platform_machine == 'arm64'",
         "mlx-arsenal==0.2.4; sys_platform == 'darwin' and platform_machine == 'arm64'",
         "ltx-core-mlx @ git+https://github.com/dgrauet/ltx-2-mlx.git@747b30ef10e92a011e85b2aa0f6c4ee86ced5218#subdirectory=packages/ltx-core-mlx ; sys_platform == 'darwin' and platform_machine == 'arm64'",
-        "ltx-pipelines-mlx @ git+https://github.com/dgrauet/ltx-2-mlx.git@747b30ef10e92a011e85b2aa0f6c4ee86ced5218#subdirectory=packages/ltx-pipelines-mlx ; sys_platform == 'darwin' and platform_machine == 'arm64'"
+        "ltx-pipelines-mlx @ git+https://github.com/dgrauet/ltx-2-mlx.git@747b30ef10e92a011e85b2aa0f6c4ee86ced5218#subdirectory=packages/ltx-pipelines-mlx ; sys_platform == 'darwin' and platform_machine == 'arm64'",
+        "transformers==5.15.1; sys_platform == 'darwin' and platform_machine == 'arm64'",
+        "tokenizers==0.22.2; sys_platform == 'darwin' and platform_machine == 'arm64'",
+        "huggingface_hub==1.33.0; sys_platform == 'darwin' and platform_machine == 'arm64'",
+        "einops"
       ]
     }
   },
@@ -515,10 +519,66 @@
         "icon": "ListVideo",
         "group": "video"
       }
+    },
+    {
+      "class_name": "DiffusionRendererInverseNode",
+      "file_path": "vibe_nodes_library/diffusionRenderer/diffusion_renderer_inverse_node.py",
+      "metadata": {
+        "category": "Plate Prep",
+        "description": "NVIDIA DiffusionRenderer inverse renderer (nexuslrf/diffusion_renderer-inverse-svd): estimates basecolor, metallic, roughness, normal, depth and diffuse albedo passes from a video. Needs ~22 GB+ VRAM (CUDA); MPS untested. Non-commercial licence.",
+        "display_name": "DiffusionRenderer Inverse",
+        "icon": "clapperboard",
+        "group": "edit"
+      }
+    },
+    {
+      "class_name": "Sam31MlxSegmentImage",
+      "file_path": "vibe_nodes_library/sam31Mlx/sam31_mlx_segment_image.py",
+      "metadata": {
+        "category": "image",
+        "description": "Segment objects in an image from a text prompt with SAM 3.1 on Apple Silicon (MLX). MLX clone of the CUDA 'SAM3 Segment Image' node. Model: mlx-community/sam3.1-bf16.",
+        "display_name": "SAM3.1 Segment Image (MLX)",
+        "icon": "Scan",
+        "group": "edit"
+      }
+    },
+    {
+      "class_name": "Sam31MlxSegmentVideo",
+      "file_path": "vibe_nodes_library/sam31Mlx/sam31_mlx_segment_video.py",
+      "metadata": {
+        "category": "video",
+        "description": "Segment and track every match for one text prompt through a video with SAM 3.1 on Apple Silicon (MLX). MLX clone of the CUDA 'SAM3 Segment Video' node. Outputs one mask video per object plus labels for the Cryptomatte Compiler.",
+        "display_name": "SAM3.1 Segment Video (MLX)",
+        "icon": "ScanEye",
+        "group": "video"
+      }
+    },
+    {
+      "class_name": "Sam31MlxMultiplexVideo",
+      "file_path": "vibe_nodes_library/sam31Mlx/sam31_mlx_multiplex_video.py",
+      "metadata": {
+        "category": "video",
+        "description": "Segment and track multiple objects (comma-separated prompts) through a video with SAM 3.1 Object Multiplex on Apple Silicon (MLX). MLX clone of the CUDA 'SAM3.1 Multiplex Video' node. Outputs one mask video per object plus labels for the Cryptomatte Compiler.",
+        "display_name": "SAM3.1 Multiplex Video (MLX)",
+        "icon": "ScanEye",
+        "group": "video"
+      }
+    },
+    {
+      "class_name": "Ideogram46Dev",
+      "file_path": "vibe_nodes_library/ideogram46/ideogram46_node.py",
+      "metadata": {
+        "category": "image",
+        "description": "Text-to-image and instruction editing with Ideogram 4.6 dev. Pick ideogram-ai/Ideogram-4.6-dev (diffusers) or a VisualInference MLX build (Apple Silicon) in the model dropdown. Non-commercial licence.",
+        "display_name": "Ideogram 4.6 Dev",
+        "icon": "Image",
+        "group": "create"
+      }
     }
   ],
   "workflows": [
-    ""
+    "workflows/local_normalcrafter.py",
+    "workflows/local_plate_2_cryptomatte.py"
   ],
   "is_default_library": false
 }

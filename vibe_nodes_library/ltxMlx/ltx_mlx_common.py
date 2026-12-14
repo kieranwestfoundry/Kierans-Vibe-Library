@@ -121,6 +121,7 @@ def _latest_versioned(files: list[str], stem: str) -> str | None:
 
 def required_files(repo_files: list[str], mode: str, low_ram_streaming: bool) -> list[str]:
     """Minimal file set for a mode, so we never pull the whole ~60 GB repo."""
+    mode = _DOWNLOAD_MODE.get(mode, mode)  # ic_lora -> distilled file set
     files = set(f for f in repo_files if f.endswith(".json"))
     for name in (
         "connector.safetensors",
@@ -155,6 +156,65 @@ def required_files(repo_files: list[str], mode: str, low_ram_streaming: bool) ->
     return sorted(files)
 
 
+# Pre-download guard: size the fetch and refuse a transformer this Mac can't hold,
+# *before* snapshot_download starts pulling tens of GB.
+# Budgets derived from the pack notes in MODEL_CHOICES: q4 (~11.3 GB) fits 16 GB
+# without streaming; q8 needs low_ram_streaming on 16 GB; bf16 needs 32 GB+ with it.
+RAM_BUDGET_NO_STREAMING = 0.80  # x physical RAM
+RAM_BUDGET_STREAMING = 1.25  # x physical RAM (blocks stream from mmap'd safetensors)
+
+
+def physical_ram_bytes() -> int | None:
+    import subprocess
+
+    try:
+        out = subprocess.run(
+            ["/usr/sbin/sysctl", "-n", "hw.memsize"], capture_output=True, text=True, timeout=5, check=True
+        )
+        return int(out.stdout.strip())
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        return os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
+    except (ValueError, OSError, AttributeError):
+        return None
+
+
+def preflight_download(model: str, allow: list[str], low_ram_streaming: bool, log: Callable[[str], None]) -> None:
+    """Log download size (new vs cached) and block packs too big for this machine's RAM."""
+    try:
+        from huggingface_hub import get_paths_info, try_to_load_from_cache
+
+        sizes = {f.path: int(getattr(f, "size", 0) or 0) for f in get_paths_info(model, allow)}
+    except Exception as e:  # noqa: BLE001  (offline / API hiccup: don't block a cached run)
+        log(f"Preflight skipped (couldn't read file sizes: {type(e).__name__}: {e}).")
+        return
+
+    gb = 1e9
+    cached = sum(s for f, s in sizes.items() if isinstance(try_to_load_from_cache(model, f), str))
+    total = sum(sizes.values())
+    log(f"Download: {(total - cached) / gb:.1f} GB new, {cached / gb:.1f} GB already cached ({total / gb:.1f} GB total).")
+
+    transformers = {f: s for f, s in sizes.items() if f.startswith("transformer")}
+    ram = physical_ram_bytes()
+    if not transformers or not ram:
+        return
+    name, size = max(transformers.items(), key=lambda kv: kv[1])
+    budget = ram * (RAM_BUDGET_STREAMING if low_ram_streaming else RAM_BUDGET_NO_STREAMING)
+    log(f"Largest transformer: {name} {size / gb:.1f} GB vs {budget / gb:.1f} GB budget ({ram / gb:.1f} GB RAM).")
+    if size > budget:
+        hint = (
+            "Use dgrauet/ltx-2.3-mlx-q4."
+            if low_ram_streaming
+            else "Use dgrauet/ltx-2.3-mlx-q4, or turn on low_ram_streaming (q8 on 16 GB)."
+        )
+        raise RuntimeError(
+            f"{model}: {name} is {size / gb:.1f} GB but this Mac has {ram / gb:.1f} GB unified memory "
+            f"(budget {budget / gb:.1f} GB, low_ram_streaming={low_ram_streaming}). Nothing downloaded. {hint} "
+            "Set local_model_dir to bypass this check."
+        )
+
+
 def resolve_model_dir(model: str, mode: str, low_ram_streaming: bool, log: Callable[[str], None]) -> Path:
     local = Path(model).expanduser()
     if local.is_dir():
@@ -165,6 +225,7 @@ def resolve_model_dir(model: str, mode: str, low_ram_streaming: bool, log: Calla
 
     repo_files = list_repo_files(model)
     allow = required_files(repo_files, mode, low_ram_streaming)
+    preflight_download(model, allow, low_ram_streaming, log)
     log(f"Fetching {len(allow)} files from {model} for mode '{mode}':\n  " + "\n  ".join(allow))
     return Path(snapshot_download(model, allow_patterns=allow))
 
@@ -192,8 +253,11 @@ def build_pipeline(cfg: dict, log: Callable[[str], None]) -> Any:
     ensure_ffmpeg_on_path()
     model_dir = resolve_model_dir(cfg["model"], cfg["mode"], cfg["low_ram_streaming"], log)
     prefetch_gemma(cfg["gemma_model_id"], log)
+    ic_lora_file = resolve_ic_lora(cfg.get("ic_lora") or DEFAULT_IC_LORA, log) if cfg["mode"] == "ic_lora" else None
 
     def _construct() -> Any:
+        if ic_lora_file:
+            return construct_ic_lora_pipeline(model_dir, cfg, ic_lora_file)
         import ltx_pipelines_mlx
 
         cls = getattr(ltx_pipelines_mlx, _MODE_CLASS[cfg["mode"]])
@@ -239,3 +303,66 @@ def snap_dims(width: int, height: int, mode: str) -> tuple[int, int]:
     w = max(grid, int(round(width / grid)) * grid)
     h = max(grid, int(round(height / grid)) * grid)
     return w, h
+
+
+# ---------------------------------------------------------------------------
+# IC-LoRA mode: video-to-video via a control/reference video (depth/canny/pose)
+# ---------------------------------------------------------------------------
+# Backend: ltx_pipelines_mlx.ICLoraPipeline. Stage 1 runs at half res with the
+# IC-LoRA fused; the reference is read at the LoRA's own downscale factor
+# (Union Control = ref0.5, taken from the LoRA metadata by the pipeline).
+
+MODE_CHOICES.append("ic_lora")
+_MODE_CLASS["ic_lora"] = "ICLoraPipeline"
+DEFAULT_IC_LORA = "Lightricks/LTX-2.3-22b-IC-LoRA-Union-Control"
+# upsample_refine: half-res gen with control, latent upscale, control-aware refine (refine_steps=3).
+# two_stage: upstream default; stage-2 refine drops the control (weaker adherence).
+# single_stage: control at full res throughout; heaviest.
+IC_LORA_STAGES = ["upsample_refine", "two_stage", "single_stage"]
+# ic_lora uses the distilled transformer in both stages, so it needs the distilled file set.
+_DOWNLOAD_MODE = {"ic_lora": "distilled"}
+
+
+def with_ic_lora(cfg: dict, ic_lora: str) -> dict:
+    """Add the IC-LoRA to an ic_lora-mode config and re-hash. Other modes pass through untouched."""
+    if cfg.get("mode") != "ic_lora":
+        return cfg
+    out = {k: v for k, v in cfg.items() if k != "config_hash"}
+    out["ic_lora"] = (ic_lora or DEFAULT_IC_LORA).strip()
+    out["config_hash"] = hashlib.sha1(json.dumps(out, sort_keys=True).encode()).hexdigest()[:12]
+    return out
+
+
+def resolve_ic_lora(ic_lora: str, log: Callable[[str], None]) -> str:
+    """Local .safetensors path, or fetch only the single .safetensors from an HF repo."""
+    local = Path(ic_lora).expanduser()
+    if local.is_file():
+        log(f"Using local IC-LoRA: {local}")
+        return str(local)
+    from huggingface_hub import hf_hub_download, list_repo_files
+
+    weights = [f for f in list_repo_files(ic_lora) if f.endswith(".safetensors")]
+    if len(weights) != 1:
+        raise ValueError(
+            f"IC-LoRA repo {ic_lora} has {len(weights)} .safetensors files ({', '.join(weights) or 'none'}); "
+            "set ic_lora to a local .safetensors path instead."
+        )
+    preflight_download(ic_lora, weights, True, log)  # size log only (no transformer files, so no RAM block)
+    log(f"Fetching IC-LoRA: {ic_lora}/{weights[0]}")
+    return hf_hub_download(ic_lora, weights[0])
+
+
+def construct_ic_lora_pipeline(model_dir: Path, cfg: dict, ic_lora_file: str) -> Any:
+    """Runs on the MLX thread (called from build_pipeline's _construct)."""
+    import ltx_pipelines_mlx
+
+    pipe = ltx_pipelines_mlx.ICLoraPipeline(
+        str(model_dir),
+        lora_paths=[(ic_lora_file, 1.0)],  # IC-LoRA at 1.0 (official workflows); control strength is per video
+        gemma_model_id=cfg["gemma_model_id"],
+        low_memory=True,
+        low_ram_streaming=cfg["low_ram_streaming"],
+    )
+    if cfg["lora_path"]:  # optional style LoRA, same mechanism as the other modes
+        pipe._pending_loras = [(cfg["lora_path"], cfg["lora_strength"])]
+    return pipe
